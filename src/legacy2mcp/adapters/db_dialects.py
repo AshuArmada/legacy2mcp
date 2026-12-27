@@ -31,6 +31,7 @@ import contextlib
 import re
 import unicodedata
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -38,7 +39,22 @@ from typing import Any
 
 from legacy2mcp.adapters.base import AdapterError
 
-_PARAM_TOKEN = re.compile(r":([A-Za-z_][A-Za-z0-9_]*)")
+_PARAM_TOKEN_OR_SKIP = re.compile(
+    r"'(?:''|[^'])*'"  # single-quoted string literal ('' escapes)
+    r'|"(?:""|[^"])*"'  # double-quoted identifier ("" escapes)
+    r"|--[^\r\n]*"  # line comment
+    r"|/\*[\s\S]*?\*/"  # block comment
+    r"|::[A-Za-z_][A-Za-z0-9_]*"  # ::type cast
+    r"|:([A-Za-z_][A-Za-z0-9_]*)"  # named bind parameter
+)
+
+
+def _replace_named_params(sql: str, replace: Callable[[re.Match[str]], str]) -> str:
+    """Replace `:name` bind parameters, skipping literals, comments, and `::cast`."""
+    return _PARAM_TOKEN_OR_SKIP.sub(
+        lambda m: replace(m) if m.group(1) is not None else m.group(0),
+        sql,
+    )
 
 
 def _split_odbc_connection_string(value: str) -> list[str]:
@@ -316,7 +332,7 @@ class DbDialect(ABC):
             order.append(m.group(1))
             return "?"
 
-        translated = _PARAM_TOKEN.sub(_replace, sql)
+        translated = _replace_named_params(sql, _replace)
         values = [params[name] for name in order]
         cur = conn.cursor()
         cur.execute(translated, values)
@@ -410,7 +426,7 @@ class PostgresDialect(DbDialect):
     def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         # psycopg reads `%` in the SQL text as a placeholder, so a literal
         # one (a LIKE pattern) is doubled first.
-        translated = _PARAM_TOKEN.sub(lambda m: f"%({m.group(1)})s", sql.replace("%", "%%"))
+        translated = _replace_named_params(sql.replace("%", "%%"), lambda m: f"%({m.group(1)})s")
         try:
             with conn.cursor() as cur:
                 cur.execute(translated, params)
@@ -931,7 +947,7 @@ class Db2Dialect(DbDialect):
             order.append(match.group(1))
             return "?"
 
-        translated = _PARAM_TOKEN.sub(_replace, sql)
+        translated = _replace_named_params(sql, _replace)
         values = [params[name] for name in order]
         cur = conn.cursor()
         cur.execute(translated, values)
@@ -1055,7 +1071,7 @@ class TeradataDialect(DbDialect):
             order.append(match.group(1))
             return "?"
 
-        translated = _PARAM_TOKEN.sub(_replace, sql)
+        translated = _replace_named_params(sql, _replace)
         values = [params[name] for name in order]
         cur = conn.cursor()
         cur.execute(translated, values)
@@ -1153,7 +1169,7 @@ class FirebirdDialect(DbDialect):
             order.append(match.group(1))
             return "?"
 
-        translated = _PARAM_TOKEN.sub(_replace, sql)
+        translated = _replace_named_params(sql, _replace)
         cur = conn.cursor()
         cur.execute(translated, [params[name] for name in order])
         rows = self._rows_from_cursor(cur)
@@ -1248,7 +1264,7 @@ class SqlAnywhereDialect(DbDialect):
             order.append(match.group(1))
             return "?"
 
-        translated = _PARAM_TOKEN.sub(_replace, sql)
+        translated = _replace_named_params(sql, _replace)
         values = [params[name] for name in order]
         cur = conn.cursor()
         cur.execute(translated, values)
@@ -1713,7 +1729,7 @@ class MySqlDialect(DbDialect):
     def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         # PyMySQL fills placeholders in with Python's % operator, so a
         # literal `%` (a LIKE pattern) is doubled first.
-        translated = _PARAM_TOKEN.sub(lambda m: f"%({m.group(1)})s", sql.replace("%", "%%"))
+        translated = _replace_named_params(sql.replace("%", "%%"), lambda m: f"%({m.group(1)})s")
         with conn.cursor() as cur:
             cur.execute(translated, params)
             return self._rows_from_cursor(cur)
@@ -2193,7 +2209,7 @@ class InformixDialect(DbDialect):
             order.append(match.group(1))
             return "?"
 
-        translated = _PARAM_TOKEN.sub(_replace, sql)
+        translated = _replace_named_params(sql, _replace)
         cur = conn.cursor()
         cur.execute(translated, [params[name] for name in order])
         # No commit(): the connection is in autocommit mode (see connect()).

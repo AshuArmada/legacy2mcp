@@ -543,6 +543,49 @@ def test_postgres_doubles_a_literal_percent_in_named_sql():
     assert params == {"status": "open"}
 
 
+def test_postgres_preserves_casts_literals_identifiers_and_comments_in_named_sql():
+    conn = FakeConnection()
+    PostgresDialect().execute_named(
+        conn,
+        'SELECT total::numeric, :id::int, "col:name" -- :line_ignored\n'
+        "/* :block_ignored */ FROM logs WHERE msg = 'it''s err:timeout' AND status = :status",
+        {"id": 7, "status": "open"},
+    )
+
+    sql, params = conn.cur.calls[0]
+    assert sql == (
+        'SELECT total::numeric, %(id)s::int, "col:name" -- :line_ignored\n'
+        "/* :block_ignored */ FROM logs WHERE msg = 'it''s err:timeout' AND status = %(status)s"
+    )
+    assert params == {"id": 7, "status": "open"}
+
+
+def test_positional_dialect_skips_literals_and_comments_in_named_sql():
+    conn = FakeConnection()
+    SqlServerDialect().execute_named(
+        conn,
+        "SELECT total::numeric FROM logs WHERE msg = 'err:timeout' -- :ignored\n AND id = :id",
+        {"id": 1},
+    )
+
+    sql, values = conn.cur.calls[0]
+    assert sql == "SELECT total::numeric FROM logs WHERE msg = 'err:timeout' -- :ignored\n AND id = ?"
+    assert values == [1]
+
+
+def test_mysql_preserves_literal_colons_alongside_percent_escaping():
+    conn = FakeConnection()
+    MySqlDialect().execute_named(
+        conn,
+        "SELECT id FROM logs WHERE msg = 'err:timeout' AND note LIKE 'rush%' AND status = :status",
+        {"status": "open"},
+    )
+
+    sql, params = conn.cur.calls[0]
+    assert sql == "SELECT id FROM logs WHERE msg = 'err:timeout' AND note LIKE 'rush%%' AND status = %(status)s"
+    assert params == {"status": "open"}
+
+
 def test_mysql_translates_named_to_pyformat_and_keeps_a_literal_percent():
     conn = FakeConnection()
     rows = MySqlDialect().execute_named(
