@@ -108,7 +108,13 @@ def _merge_ref_siblings(target: dict, siblings: dict) -> dict:
             if key in target:
                 merged[key] = old
         elif isinstance(old, kind):
-            merged[key] = {**old, **new} if kind is dict else [*old, *new]
+            if kind is dict:
+                merged[key] = {**old, **new}
+            elif key == "required":
+                combined = [*old, *new]
+                merged[key] = list(dict.fromkeys(combined)) if all(isinstance(item, str) for item in combined) else combined
+            else:
+                merged[key] = [*old, *new]
     return merged
 
 
@@ -136,10 +142,12 @@ def _resolve_ref(spec: dict, schema: dict | None) -> dict:
         if not isinstance(target, dict):
             return {}
         current = target
+    merged_any = False
     for layer in reversed(layers):
         if layer:
             current = _merge_ref_siblings(current, layer)
-    return current
+            merged_any = True
+    return current if merged_any or not seen else dict(current)
 
 
 def _resolve_schema(spec: dict, schema: dict | None, seen: tuple[str, ...] = ()) -> dict:

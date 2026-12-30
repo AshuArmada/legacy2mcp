@@ -587,6 +587,9 @@ def test_resolve_ref_decodes_rfc6901_and_percent_encoding_and_list_indices():
     assert openapi._resolve_ref(spec, {"$ref": "#/components/schemas/a~01b"}) == {"type": "boolean"}
     assert openapi._resolve_ref(spec, {"$ref": "#/components/schemas/My%20Schema"}) == {"type": "number"}
     assert openapi._resolve_ref(spec, {"$ref": "#/components/schemas/a%2Fb"}) == {"type": "string"}
+    literal_slash_spec = {"components": {"schemas": {"a/b": {"type": "integer"}}}}
+    assert openapi._resolve_ref(literal_slash_spec, {"$ref": "#/components/schemas/a%2Fb"}) == {}
+    assert openapi._resolve_ref(literal_slash_spec, {"$ref": "#/components/schemas/a~1b"}) == {"type": "integer"}
     assert openapi._resolve_ref(spec, {"$ref": "#/components/schemas/Wrap/allOf/0"}) == {"type": "string", "enum": ["x", "y"]}
     # Invalid RFC 6901 list indices (including >4300 digits) must return {}.
     assert openapi._resolve_ref(spec, {"$ref": "#/components/schemas/Wrap/allOf/00"}) == {}
@@ -635,6 +638,28 @@ def test_resolve_ref_combines_structural_siblings_and_ignores_malformed_types():
         "id": ("integer", True),
         "name": ("string", False),
     }
+    # Overlapping string `required` entries are deduplicated while preserving order.
+    merged_req = openapi._resolve_ref(spec, {"$ref": "#/components/schemas/Base", "required": ["id", "name"]})
+    assert merged_req["required"] == ["id", "name"]
+    # Unhashable malformed entries in `required` do not crash deduplication.
+    unhashable_req = openapi._resolve_ref(spec, {"$ref": "#/components/schemas/Base", "required": [{"bad": 1}]})
+    assert unhashable_req["required"] == ["id", {"bad": 1}]
+
+
+def test_resolve_ref_returns_fresh_dict_without_siblings():
+    spec = {
+        "components": {
+            "schemas": {
+                "Alias": {"$ref": "#/components/schemas/Order"},
+                "Order": {"type": "object", "properties": {"id": {"type": "integer"}}},
+            }
+        }
+    }
+    for ref in ("#/components/schemas/Order", "#/components/schemas/Alias"):
+        out = openapi._resolve_ref(spec, {"$ref": ref})
+        assert out is not spec["components"]["schemas"]["Order"]
+        out["extra"] = True
+        assert "extra" not in spec["components"]["schemas"]["Order"]
 
 
 def test_resolve_ref_handles_cycles_external_and_non_string_refs():
