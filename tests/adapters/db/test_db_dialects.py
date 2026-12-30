@@ -586,6 +586,99 @@ def test_mysql_preserves_literal_colons_alongside_percent_escaping():
     assert params == {"status": "open"}
 
 
+def test_postgres_dollar_quotes_escape_strings_and_inverse_polarity():
+    conn = FakeConnection()
+    PostgresDialect().execute_named(
+        conn,
+        "SELECT $$a:ignored1$$, $q$x$$y:ignored2$q$, E'it\\'s :ignored3\\\\', e'line\\\n:ignored4', "
+        "foo$bar$baz, 'C:\\path\\', arr[:end_idx] FROM t WHERE a = :a::int AND b = $1 + :b",
+        {"end_idx": 3, "a": 1, "b": 2},
+    )
+    sql, params = conn.cur.calls[0]
+    assert sql == (
+        "SELECT $$a:ignored1$$, $q$x$$y:ignored2$q$, E'it\\'s :ignored3\\\\', e'line\\\n:ignored4', "
+        "foo$bar$baz, 'C:\\path\\', arr[%(end_idx)s] FROM t WHERE a = %(a)s::int AND b = $1 + %(b)s"
+    )
+    assert params == {"end_idx": 3, "a": 1, "b": 2}
+    # Two separate dollar-quoted blocks must not swallow a parameter between them.
+    conn2 = FakeConnection()
+    PostgresDialect().execute_named(
+        conn2,
+        "SELECT $$x:1$$, :id, $$y:2$$",
+        {"id": 9},
+    )
+    assert conn2.cur.calls[0][0] == "SELECT $$x:1$$, %(id)s, $$y:2$$"
+    # Unclosed dollar-quote or identifier-attached E' does not crash or swallow :id.
+    conn3 = FakeConnection()
+    PostgresDialect().execute_named(conn3, "SELECT $tag$unclosed, TYPE'x:y' WHERE id = :id", {"id": 4})
+    assert conn3.cur.calls[0][0] == "SELECT $tag$unclosed, TYPE'x:y' WHERE id = %(id)s"
+
+
+def test_mysql_backticks_backslash_escapes_and_hash_comments():
+    conn = FakeConnection()
+    MySqlDialect().execute_named(
+        conn,
+        "SELECT `col:name`, `a``:b`, 'it\\'s :ignored1', \"he\\\"s :ignored2\", '# :not_comment', "
+        "`# :also_ident`, 'ok\\\\' # :ignored3\n"
+        "FROM t WHERE note LIKE 'x%' AND status = :status",
+        {"status": "open"},
+    )
+    sql, params = conn.cur.calls[0]
+    assert sql == (
+        "SELECT `col:name`, `a``:b`, 'it\\'s :ignored1', \"he\\\"s :ignored2\", '# :not_comment', "
+        "`# :also_ident`, 'ok\\\\' # :ignored3\n"
+        "FROM t WHERE note LIKE 'x%%' AND status = %(status)s"
+    )
+    assert params == {"status": "open"}
+
+
+@pytest.mark.parametrize(
+    "dialect_cls",
+    [SqlServerDialect, AccessDialect, SqlAnywhereDialect, SybaseAseDialect],
+)
+def test_bracket_identifier_dialects_skip_colons_in_brackets_without_backslash_escapes(dialect_cls):
+    conn = FakeConnection()
+    dialect_cls().execute_named(
+        conn,
+        "SELECT [col:name], [a]]:b], 'x[y' FROM [tbl:1] WHERE path = 'C:\\dir\\' AND id = :id",
+        {"id": 5},
+    )
+    assert conn.cur.calls[0] == (
+        "SELECT [col:name], [a]]:b], 'x[y' FROM [tbl:1] WHERE path = 'C:\\dir\\' AND id = ?",
+        [5],
+    )
+
+
+def test_sqlanywhere_binds_double_bracket_arrays_and_skips_backticks():
+    conn = FakeConnection()
+    SqlAnywhereDialect().execute_named(
+        conn,
+        "SELECT x1[[:i]], x1[[ [n:m] + :j ]], `c:d`, [a:b] FROM t WHERE path = 'C:\\dir\\' AND id = :id",
+        {"i": 1, "j": 2, "id": 5},
+    )
+    assert conn.cur.calls[0] == (
+        "SELECT x1[[?]], x1[[ [n:m] + ? ]], `c:d`, [a:b] FROM t WHERE path = 'C:\\dir\\' AND id = ?",
+        [1, 2, 5],
+    )
+
+
+@pytest.mark.parametrize(
+    "dialect_cls",
+    [Db2Dialect, TeradataDialect, FirebirdDialect, InformixDialect, OpenEdgeDialect],
+)
+def test_standard_sql_dialects_do_not_enable_dialect_specific_quoting(dialect_cls):
+    conn = FakeConnection()
+    dialect_cls().execute_named(
+        conn,
+        "SELECT arr[:idx] FROM t WHERE path = 'C:\\dir\\' AND id = :id",
+        {"idx": 2, "id": 7},
+    )
+    assert conn.cur.calls[0] == (
+        "SELECT arr[?] FROM t WHERE path = 'C:\\dir\\' AND id = ?",
+        [2, 7],
+    )
+
+
 def test_mysql_translates_named_to_pyformat_and_keeps_a_literal_percent():
     conn = FakeConnection()
     rows = MySqlDialect().execute_named(

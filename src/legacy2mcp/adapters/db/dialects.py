@@ -39,20 +39,61 @@ from typing import Any
 
 from legacy2mcp.adapters.base import AdapterError
 
-_PARAM_TOKEN_OR_SKIP = re.compile(
-    r"'(?:''|[^'])*'"  # single-quoted string literal ('' escapes)
-    r'|"(?:""|[^"])*"'  # double-quoted identifier ("" escapes)
-    r"|--[^\r\n]*"  # line comment
-    r"|/\*[\s\S]*?\*/"  # block comment
-    r"|::[A-Za-z_][A-Za-z0-9_]*"  # ::type cast
-    r"|:([A-Za-z_][A-Za-z0-9_]*)"  # named bind parameter
-)
+
+def _compile_param_pattern(
+    *,
+    backslash_escapes: bool = False,
+    escape_strings: bool = False,
+    backticks: bool = False,
+    dollar_quotes: bool = False,
+    bracket_idents: bool = False,
+    double_bracket_arrays: bool = False,
+    hash_comments: bool = False,
+) -> re.Pattern[str]:
+    """Build a lexer regex skipping dialect-appropriate SQL literals, identifiers,
+    comments, and `::cast` tokens while capturing `:name` bind parameters."""
+    parts: list[str] = []
+    if escape_strings:
+        parts.append(r"(?<![A-Za-z0-9_])[Ee]'(?:\\[\s\S]|''|[^'\\])*'")
+    if backslash_escapes:
+        parts.append(r"'(?:\\[\s\S]|''|[^'\\])*'")
+        parts.append(r'"(?:\\[\s\S]|""|[^"\\])*"')
+    else:
+        parts.append(r"'(?:''|[^'])*'")
+        parts.append(r'"(?:""|[^"])*"')
+    if backticks:
+        parts.append(r"`(?:``|[^`])*`")
+    if bracket_idents:
+        # SQL Anywhere indexes arrays with `[[expr]]`; avoid treating `[[` as an identifier opener.
+        opener = r"(?<!\[)\[(?!\[)" if double_bracket_arrays else r"\["
+        parts.append(opener + r"(?:\]\]|[^\]])*\]")
+    if dollar_quotes:
+        parts.append(r"(?<![A-Za-z0-9_$])(?P<dtag>\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$)[\s\S]*?(?P=dtag)")
+    parts.append(r"--[^\r\n]*")
+    if hash_comments:
+        parts.append(r"#[^\r\n]*")
+    parts.append(r"/\*[\s\S]*?\*/")
+    parts.append(r"::[A-Za-z_][A-Za-z0-9_]*")
+    parts.append(r":(?P<param>[A-Za-z_][A-Za-z0-9_]*)")
+    return re.compile("|".join(parts))
 
 
-def _replace_named_params(sql: str, replace: Callable[[re.Match[str]], str]) -> str:
-    """Replace `:name` bind parameters, skipping literals, comments, and `::cast`."""
-    return _PARAM_TOKEN_OR_SKIP.sub(
-        lambda m: replace(m) if m.group(1) is not None else m.group(0),
+_PARAM_TOKEN_OR_SKIP = _compile_param_pattern()
+_POSTGRES_PARAM_PATTERN = _compile_param_pattern(dollar_quotes=True, escape_strings=True)
+# Assumes default MySQL/MariaDB SQL mode (backslash escapes enabled, ANSI_QUOTES off).
+_MYSQL_PARAM_PATTERN = _compile_param_pattern(backslash_escapes=True, backticks=True, hash_comments=True)
+_BRACKET_PARAM_PATTERN = _compile_param_pattern(bracket_idents=True)
+_SQLANYWHERE_PARAM_PATTERN = _compile_param_pattern(bracket_idents=True, double_bracket_arrays=True, backticks=True)
+
+
+def _replace_named_params(
+    sql: str,
+    replace: Callable[[str], str],
+    pattern: re.Pattern[str] = _PARAM_TOKEN_OR_SKIP,
+) -> str:
+    """Replace `:name` bind parameters, skipping literals, identifiers, comments, and `::cast`."""
+    return pattern.sub(
+        lambda m: replace(m.group("param")) if m.group("param") is not None else m.group(0),
         sql,
     )
 
@@ -230,6 +271,7 @@ class DbDialect(ABC):
     in db_adapter.py so the allowlist/schema logic has one home."""
 
     name: str = "base"
+    _param_pattern: re.Pattern[str] = _PARAM_TOKEN_OR_SKIP
     # The schema a procedure is looked up and called in when config doesn't
     # name one. Only set on the dialects that can call procedures.
     default_schema: str | None = None
@@ -328,11 +370,11 @@ class DbDialect(ABC):
         """Translate `:name` placeholders to ordered positional `?` values."""
         order: list[str] = []
 
-        def _replace(m: re.Match) -> str:
-            order.append(m.group(1))
+        def _replace(name: str) -> str:
+            order.append(name)
             return "?"
 
-        translated = _replace_named_params(sql, _replace)
+        translated = _replace_named_params(sql, _replace, self._param_pattern)
         values = [params[name] for name in order]
         cur = conn.cursor()
         cur.execute(translated, values)
@@ -361,6 +403,7 @@ class DbDialect(ABC):
 class PostgresDialect(DbDialect):
     name = "postgres"
     default_schema = "public"
+    _param_pattern = _POSTGRES_PARAM_PATTERN
 
     def connect(self, dsn: str, timeout_seconds: float) -> Any:
         import psycopg
@@ -426,7 +469,7 @@ class PostgresDialect(DbDialect):
     def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         # psycopg reads `%` in the SQL text as a placeholder, so a literal
         # one (a LIKE pattern) is doubled first.
-        translated = _replace_named_params(sql.replace("%", "%%"), lambda m: f"%({m.group(1)})s")
+        translated = _replace_named_params(sql.replace("%", "%%"), lambda name: f"%({name})s", self._param_pattern)
         try:
             with conn.cursor() as cur:
                 cur.execute(translated, params)
@@ -544,6 +587,7 @@ class PostgresDialect(DbDialect):
 class SqlServerDialect(DbDialect):
     name = "mssql"
     default_schema = "dbo"
+    _param_pattern = _BRACKET_PARAM_PATTERN
 
     def connect(self, dsn: str, timeout_seconds: float) -> Any:
         import pyodbc
@@ -787,6 +831,7 @@ class AccessDialect(DbDialect):
     """Microsoft Access .mdb/.accdb through the optional pyodbc driver."""
 
     name = "access"
+    _param_pattern = _BRACKET_PARAM_PATTERN
 
     def connect(self, dsn: str, timeout_seconds: float) -> Any:
         import pyodbc
@@ -943,11 +988,11 @@ class Db2Dialect(DbDialect):
     def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         order: list[str] = []
 
-        def _replace(match: re.Match) -> str:
-            order.append(match.group(1))
+        def _replace(name: str) -> str:
+            order.append(name)
             return "?"
 
-        translated = _replace_named_params(sql, _replace)
+        translated = _replace_named_params(sql, _replace, self._param_pattern)
         values = [params[name] for name in order]
         cur = conn.cursor()
         cur.execute(translated, values)
@@ -1067,11 +1112,11 @@ class TeradataDialect(DbDialect):
     def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         order: list[str] = []
 
-        def _replace(match: re.Match) -> str:
-            order.append(match.group(1))
+        def _replace(name: str) -> str:
+            order.append(name)
             return "?"
 
-        translated = _replace_named_params(sql, _replace)
+        translated = _replace_named_params(sql, _replace, self._param_pattern)
         values = [params[name] for name in order]
         cur = conn.cursor()
         cur.execute(translated, values)
@@ -1165,11 +1210,11 @@ class FirebirdDialect(DbDialect):
     def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         order: list[str] = []
 
-        def _replace(match: re.Match) -> str:
-            order.append(match.group(1))
+        def _replace(name: str) -> str:
+            order.append(name)
             return "?"
 
-        translated = _replace_named_params(sql, _replace)
+        translated = _replace_named_params(sql, _replace, self._param_pattern)
         cur = conn.cursor()
         cur.execute(translated, [params[name] for name in order])
         rows = self._rows_from_cursor(cur)
@@ -1181,6 +1226,7 @@ class SqlAnywhereDialect(DbDialect):
     """SAP SQL Anywhere through its ``sqlanydb`` DB-API driver."""
 
     name = "sqlanywhere"
+    _param_pattern = _SQLANYWHERE_PARAM_PATTERN
 
     def connect(self, dsn: str, timeout_seconds: float) -> Any:
         import sqlanydb
@@ -1260,11 +1306,11 @@ class SqlAnywhereDialect(DbDialect):
     def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         order: list[str] = []
 
-        def _replace(match: re.Match) -> str:
-            order.append(match.group(1))
+        def _replace(name: str) -> str:
+            order.append(name)
             return "?"
 
-        translated = _replace_named_params(sql, _replace)
+        translated = _replace_named_params(sql, _replace, self._param_pattern)
         values = [params[name] for name in order]
         cur = conn.cursor()
         cur.execute(translated, values)
@@ -1657,6 +1703,7 @@ class MySqlDialect(DbDialect):
     long as the adapter caches the connection."""
 
     name = "mysql"
+    _param_pattern = _MYSQL_PARAM_PATTERN
 
     def connect(self, dsn: str, timeout_seconds: float) -> Any:
         import pymysql
@@ -1729,7 +1776,7 @@ class MySqlDialect(DbDialect):
     def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         # PyMySQL fills placeholders in with Python's % operator, so a
         # literal `%` (a LIKE pattern) is doubled first.
-        translated = _replace_named_params(sql.replace("%", "%%"), lambda m: f"%({m.group(1)})s")
+        translated = _replace_named_params(sql.replace("%", "%%"), lambda name: f"%({name})s", self._param_pattern)
         with conn.cursor() as cur:
             cur.execute(translated, params)
             return self._rows_from_cursor(cur)
@@ -1937,6 +1984,7 @@ class SybaseAseDialect(DbDialect):
     ODBC driver (or an equivalent FreeTDS driver)."""
 
     name = "sybase"
+    _param_pattern = _BRACKET_PARAM_PATTERN
 
     def connect(self, dsn: str, timeout_seconds: float) -> Any:
         import pyodbc
@@ -2205,11 +2253,11 @@ class InformixDialect(DbDialect):
     def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         order: list[str] = []
 
-        def _replace(match: re.Match) -> str:
-            order.append(match.group(1))
+        def _replace(name: str) -> str:
+            order.append(name)
             return "?"
 
-        translated = _replace_named_params(sql, _replace)
+        translated = _replace_named_params(sql, _replace, self._param_pattern)
         cur = conn.cursor()
         cur.execute(translated, [params[name] for name in order])
         # No commit(): the connection is in autocommit mode (see connect()).
